@@ -6,6 +6,7 @@
 package mdns
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -1568,4 +1569,62 @@ func TestBrowseAddressSnapshot(t *testing.T) {
 	evts = events()
 	require.Len(t, evts, 3)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.1.102")}, evts[2].Addrs)
+}
+
+func TestBrowseAddressEviction(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		victim      dnsmessage.Type
+		incomingTTL uint32
+		remaining   string
+	}{
+		{"AAAA", dnsmessage.TypeAAAA, 120, "192.168.1.100"},
+		{"A on unknown goodbye", dnsmessage.TypeA, 0, "2001:db8::1"},
+		{"PTR", dnsmessage.TypePTR, 120, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := newFakeBrowseConn(t, time.Minute)
+			defer func() { require.NoError(t, conn.Close()) }()
+
+			emit, events := collectEvents()
+			conn.OnServiceEvent(emit)
+			require.NoError(t, conn.Browse(t.Context(), "_http._tcp"))
+
+			ctx := &messageContext{source: &net.UDPAddr{}, timestamp: time.Now()}
+			msg := buildBrowseResponseMsg(t)
+			msg.Additionals = append(msg.Additionals, mustBuildAAAA(t, "myhost.local.", "2001:db8::1", 120))
+			for _, records := range [][]dnsmessage.Resource{msg.Answers, msg.Additionals} {
+				for i := range records {
+					if records[i].Header.Type == tc.victim {
+						records[i].Header.TTL = 5
+					}
+				}
+			}
+			conn.client.handler.handle(ctx, msg)
+			require.Len(t, events(), 2)
+
+			// The victim expires first, but is still live at eviction.
+			for i := range maxCacheEntries - conn.cache.len() {
+				name := fmt.Sprintf("host%d.local.", i)
+				conn.cache.insert(mustBuildA(t, name, "192.0.2.1", 120), ctx.timestamp)
+			}
+			conn.client.handler.handle(ctx, &dnsmessage.Message{
+				Answers: []dnsmessage.Resource{mustBuildA(t, "extra.local.", "192.0.2.2", tc.incomingTTL)},
+			})
+
+			evts := events()
+			if tc.victim == dnsmessage.TypePTR {
+				require.Empty(t, conn.cache.lookup("_http._tcp.local.", tc.victim, dnsmessage.ClassINET))
+				assert.Len(t, evts, 2, "capacity eviction must not announce service removal")
+
+				return
+			}
+			require.Empty(t, conn.cache.lookup("myhost.local.", tc.victim, dnsmessage.ClassINET))
+			require.Len(t, evts, 3)
+			assert.Equal(t, ServiceUpdated, evts[2].Type)
+			remaining := netip.MustParseAddr(tc.remaining)
+			assert.Equal(t, []netip.Addr{remaining}, evts[2].Addrs)
+			assert.Equal(t, remaining, evts[2].Addr)
+		})
+	}
 }

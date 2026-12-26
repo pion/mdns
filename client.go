@@ -316,14 +316,15 @@ func (h *answerHandler) handle(ctx *messageContext, msg *dnsmessage.Message) {
 	allRecords = append(allRecords, msg.Answers...)
 	allRecords = append(allRecords, msg.Additionals...)
 
-	// Insert all received records into the cache.
-	for _, record := range allRecords {
-		h.cache.insert(record, ctx.timestamp)
-	}
-
+	// Process evictions in record order, even when a later record in
+	// this message displaces an earlier one. Evicting a PTR for space
+	// does not mean the service left the network.
 	for _, answer := range allRecords {
-		// Match against browse sessions (all record types).
+		evicted := h.cache.insert(answer, ctx.timestamp)
 		for _, session := range browseSessions {
+			if evicted != nil && (evicted.Header.Type == dnsmessage.TypeA || evicted.Header.Type == dnsmessage.TypeAAAA) {
+				session.handleExpired(*evicted)
+			}
 			session.processRecord(answer, ctx.source.Zone)
 		}
 
@@ -617,7 +618,7 @@ func (bs *browseSession) handleAddressRecord(answer dnsmessage.Resource, zone st
 	}
 	result := addrWithOptionalZone(*addr, zone)
 	bs.updateHostAddresses(answer.Header.Name.String(), func(addrs []netip.Addr) []netip.Addr {
-		// The cache may evict records before their TTL expires. Bound retained addresses too.
+		// A single cached link-local address may have multiple interface zones.
 		if len(addrs) >= maxCacheEntries || slices.Contains(addrs, result) {
 			return addrs
 		}
