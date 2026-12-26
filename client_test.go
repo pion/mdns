@@ -1500,3 +1500,72 @@ func TestBrowseRediscoveryAfterRemovalIsAddNotUpdate(t *testing.T) {
 	assert.Equal(t, ServiceAdded, evts[2].Type)
 	assert.Equal(t, netip.MustParseAddr("192.168.1.200"), evts[2].Addr)
 }
+
+func TestBrowseDualStackRefresh(t *testing.T) {
+	conn, _ := newFakeBrowseConn(t, time.Second)
+	defer func() { require.NoError(t, conn.Close()) }()
+
+	emit, events := collectEvents()
+	conn.OnServiceEvent(emit)
+	require.NoError(t, conn.Browse(t.Context(), "_http._tcp"))
+
+	msg := buildBrowseResponseMsg(t)
+	msg.Additionals = append(msg.Additionals, mustBuildAAAA(t, "myhost.local.", "fe80::1", 120))
+	ctx := &messageContext{source: &net.UDPAddr{Zone: "en0"}, timestamp: time.Now()}
+	conn.client.handler.handle(ctx, msg)
+
+	// A refresh can repeat both records in either order.
+	conn.client.handler.handle(ctx, msg)
+	msg.Additionals[2], msg.Additionals[3] = msg.Additionals[3], msg.Additionals[2]
+	conn.client.handler.handle(ctx, msg)
+
+	evts := events()
+	require.Len(t, evts, 2)
+	assert.Equal(t, ServiceAdded, evts[0].Type)
+	assert.Equal(t, ServiceUpdated, evts[1].Type)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.1.100"), netip.MustParseAddr("fe80::1%en0")}, evts[1].Addrs)
+}
+
+func TestBrowseAddressExpiry(t *testing.T) {
+	emit, events := collectEvents()
+	session := newBrowseSession(t.Context(), "_http._tcp", emit)
+	const host = "myhost.local."
+	feedInstance(t, session, "My Web", host, "192.168.1.100")
+	v6 := mustBuildAAAA(t, host, "fe80::1", 120)
+	session.processRecord(v6, "en0")
+	session.processRecord(mustBuildAAAA(t, host, "fe80::1", 0), "en0")
+	require.Len(t, events(), 2, "goodbye must wait for cache expiry")
+
+	session.handleExpired(v6)
+	evts := events()
+	require.Len(t, evts, 3)
+	v4 := netip.MustParseAddr("192.168.1.100")
+	assert.Equal(t, []netip.Addr{v4, netip.MustParseAddr("fe80::1%en0")}, evts[1].Addrs)
+	assert.Equal(t, ServiceUpdated, evts[2].Type)
+	assert.Equal(t, []netip.Addr{v4}, evts[2].Addrs)
+	assert.Equal(t, v4, evts[2].Addr)
+}
+
+func TestBrowseAddressSnapshot(t *testing.T) {
+	emit, events := collectEvents()
+	session := newBrowseSession(t.Context(), "_http._tcp", emit)
+	const host = "myhost.local."
+	feedInstance(t, session, "My Web", host, "192.168.1.100")
+	session.processRecord(mustBuildA(t, host, "192.168.1.101", 120), "")
+	evts := events()
+	require.Len(t, evts, 2)
+	require.Len(t, evts[1].Addrs, 2)
+	evts[1].Addrs[0] = netip.Addr{}
+
+	// Mutating a delivered slice must not affect the session's address set.
+	session.processRecord(mustBuildA(t, host, "192.168.1.100", 120), "")
+	require.Len(t, events(), 2)
+
+	// Changing the SRV target invalidates all of the old host's addresses.
+	session.processRecord(mustBuildSRV(t, "My Web._http._tcp.local.", "other.local.", 8080, 120), "")
+	require.Len(t, events(), 2)
+	session.processRecord(mustBuildA(t, "other.local.", "192.168.1.102", 120), "")
+	evts = events()
+	require.Len(t, evts, 3)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.1.102")}, evts[2].Addrs)
+}

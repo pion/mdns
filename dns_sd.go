@@ -61,9 +61,13 @@ type ServiceEvent struct {
 	// holds the last known state of the instance.
 	Instance ServiceInstance
 
-	// Addr is the resolved address of the service host. For
-	// ServiceRemoved events it holds the last known address.
+	// Addr is the most recently added address still in Addrs.
+	// Refreshing an existing address does not change Addr.
 	Addr netip.Addr
+
+	// Addrs contains the distinct addresses of the service host in
+	// discovery order. ServiceRemoved carries the last reported addresses.
+	Addrs []netip.Addr
 }
 
 // ServiceInstance represents a DNS-SD service instance (RFC 6763).

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -392,15 +393,14 @@ type pendingInstance struct {
 	priority uint16
 	weight   uint16
 	text     []TXTEntry
-	addr     netip.Addr
+	addrs    []netip.Addr
 	hasSRV   bool
 	hasTXT   bool
-	hasAddr  bool
 }
 
 // isComplete returns true when all required records have been resolved.
 func (p *pendingInstance) isComplete() bool {
-	return p.hasSRV && p.hasTXT && p.hasAddr
+	return p.hasSRV && p.hasTXT && len(p.addrs) > 0
 }
 
 // toServiceEvent converts a complete pending instance to a ServiceEvent.
@@ -416,7 +416,8 @@ func (p *pendingInstance) toServiceEvent() ServiceEvent {
 			Weight:   p.weight,
 			Text:     p.text,
 		},
-		Addr: p.addr,
+		Addr:  p.addrs[len(p.addrs)-1],
+		Addrs: p.addrs,
 	}
 }
 
@@ -519,7 +520,7 @@ func (bs *browseSession) processRecord(answer dnsmessage.Resource, zone string) 
 	case dnsmessage.TypePTR:
 		bs.handlePTRRecord(answer)
 	case dnsmessage.TypeSRV:
-		bs.handleSRVRecord(answer, zone)
+		bs.handleSRVRecord(answer)
 	case dnsmessage.TypeTXT:
 		bs.handleTXTRecord(answer)
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
@@ -563,7 +564,7 @@ func (bs *browseSession) handlePTRRecord(answer dnsmessage.Resource) {
 }
 
 // handleSRVRecord processes an SRV answer.
-func (bs *browseSession) handleSRVRecord(answer dnsmessage.Resource, zone string) {
+func (bs *browseSession) handleSRVRecord(answer dnsmessage.Resource) {
 	target, port, priority, weight, err := parseSRVData(answer.Body)
 	if err != nil {
 		return
@@ -574,13 +575,16 @@ func (bs *browseSession) handleSRVRecord(answer dnsmessage.Resource, zone string
 		return
 	}
 
+	if !strings.EqualFold(inst.host, target) {
+		inst.addrs = nil
+	}
 	inst.host = target
 	inst.port = port
 	inst.priority = priority
 	inst.weight = weight
 	inst.hasSRV = true
 
-	bs.tryEmit(inst, zone)
+	bs.tryEmit(inst)
 }
 
 // handleTXTRecord processes a TXT answer.
@@ -598,34 +602,43 @@ func (bs *browseSession) handleTXTRecord(answer dnsmessage.Resource) {
 	inst.text = decodeTXTRecordStrings(txts)
 	inst.hasTXT = true
 
-	bs.tryEmit(inst, "")
+	bs.tryEmit(inst)
 }
 
 // handleAddressRecord processes an A or AAAA answer.
 func (bs *browseSession) handleAddressRecord(answer dnsmessage.Resource, zone string) {
+	// Goodbyes take effect only when the cache grace period expires.
+	if answer.Header.TTL == 0 {
+		return
+	}
 	addr, err := addrFromAnswer(answer)
 	if err != nil {
 		return
 	}
+	result := addrWithOptionalZone(*addr, zone)
+	bs.updateHostAddresses(answer.Header.Name.String(), func(addrs []netip.Addr) []netip.Addr {
+		// The cache may evict records before their TTL expires. Bound retained addresses too.
+		if len(addrs) >= maxCacheEntries || slices.Contains(addrs, result) {
+			return addrs
+		}
 
-	resultAddr := addrWithOptionalZone(*addr, zone)
+		return append(addrs, result)
+	})
+}
 
-	// Match against any tracked instance whose host matches this answer name.
-	// Active instances are included so an address change raises ServiceUpdated.
-	answerName := answer.Header.Name.String()
-	for _, insts := range []map[string]*pendingInstance{bs.pending, bs.active} {
-		for _, inst := range insts {
-			if !inst.hasSRV {
+// updateHostAddresses keeps the discovery order stable across refreshes.
+// Visit active instances first: tryEmit can move a pending instance to active.
+func (bs *browseSession) updateHostAddresses(host string, update func([]netip.Addr) []netip.Addr) {
+	for _, instances := range []map[string]*pendingInstance{bs.active, bs.pending} {
+		for _, inst := range instances {
+			if !inst.hasSRV || !strings.EqualFold(inst.host, host) {
 				continue
 			}
-			if !strings.EqualFold(inst.host, answerName) {
-				continue
+			before := len(inst.addrs)
+			inst.addrs = update(inst.addrs)
+			if len(inst.addrs) != before {
+				bs.tryEmit(inst)
 			}
-
-			inst.addr = resultAddr
-			inst.hasAddr = true
-
-			bs.tryEmit(inst, zone)
 		}
 	}
 }
@@ -655,13 +668,9 @@ func (bs *browseSession) findTrackedByInstanceName(name string) *pendingInstance
 // (ServiceUpdated). Emitted instances move from pending to active so
 // their records stay monitored and a later disappearance can be
 // reported.
-func (bs *browseSession) tryEmit(inst *pendingInstance, zone string) {
+func (bs *browseSession) tryEmit(inst *pendingInstance) {
 	if !inst.isComplete() {
 		return
-	}
-
-	if zone != "" {
-		inst.addr = addrWithOptionalZone(inst.addr, zone)
 	}
 
 	evt := inst.toServiceEvent()
@@ -686,14 +695,25 @@ func (bs *browseSession) tryEmit(inst *pendingInstance, zone string) {
 	bs.emit(cloneServiceEvent(evt))
 }
 
-// handleExpired processes a resource that expired out of the record
-// cache. When the expired record is the PTR naming an instance of this
-// session's service, that instance is gone (goodbye packet or
-// unrefreshed TTL): an active instance produces a ServiceRemoved event
-// and becomes eligible for rediscovery; a pending one is silently
-// dropped. Non-PTR expirations are ignored — the instance PTR is the
-// canonical "instance exists" record for browsing (RFC 6763 §4.1).
+// Address expiry changes the set of usable addresses. Only PTR expiry
+// removes an instance, even when its last address expires.
 func (bs *browseSession) handleExpired(res dnsmessage.Resource) {
+	if res.Header.Type == dnsmessage.TypeA || res.Header.Type == dnsmessage.TypeAAAA {
+		addr, err := addrFromAnswer(res)
+		if err != nil {
+			return
+		}
+		bs.mu.Lock()
+		defer bs.mu.Unlock()
+		bs.updateHostAddresses(res.Header.Name.String(), func(addrs []netip.Addr) []netip.Addr {
+			// Cached DNS records carry no interface zone.
+			return slices.DeleteFunc(addrs, func(a netip.Addr) bool {
+				return a.WithZone("") == *addr
+			})
+		})
+
+		return
+	}
 	if res.Header.Type != dnsmessage.TypePTR {
 		return
 	}
@@ -750,7 +770,7 @@ func (bs *browseSession) removeInstanceLocked(instance string) {
 }
 
 func serviceEventsEqual(a, b ServiceEvent) bool {
-	return a.Addr == b.Addr &&
+	return a.Addr == b.Addr && slices.Equal(a.Addrs, b.Addrs) &&
 		a.Instance.Instance == b.Instance.Instance &&
 		a.Instance.Service == b.Instance.Service &&
 		a.Instance.Domain == b.Instance.Domain &&
@@ -763,6 +783,7 @@ func serviceEventsEqual(a, b ServiceEvent) bool {
 
 func cloneServiceEvent(evt ServiceEvent) ServiceEvent {
 	cloned := evt
+	cloned.Addrs = slices.Clone(evt.Addrs)
 	cloned.Instance.Text = cloneTXTEntries(evt.Instance.Text)
 
 	return cloned
