@@ -6,6 +6,7 @@
 package mdns
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -1499,4 +1500,131 @@ func TestBrowseRediscoveryAfterRemovalIsAddNotUpdate(t *testing.T) {
 	assert.Equal(t, ServiceRemoved, evts[1].Type)
 	assert.Equal(t, ServiceAdded, evts[2].Type)
 	assert.Equal(t, netip.MustParseAddr("192.168.1.200"), evts[2].Addr)
+}
+
+func TestBrowseDualStackRefresh(t *testing.T) {
+	conn, _ := newFakeBrowseConn(t, time.Second)
+	defer func() { require.NoError(t, conn.Close()) }()
+
+	emit, events := collectEvents()
+	conn.OnServiceEvent(emit)
+	require.NoError(t, conn.Browse(t.Context(), "_http._tcp"))
+
+	msg := buildBrowseResponseMsg(t)
+	msg.Additionals = append(msg.Additionals, mustBuildAAAA(t, "myhost.local.", "fe80::1", 120))
+	ctx := &messageContext{source: &net.UDPAddr{Zone: "en0"}, timestamp: time.Now()}
+	conn.client.handler.handle(ctx, msg)
+
+	// A refresh can repeat both records in either order.
+	conn.client.handler.handle(ctx, msg)
+	msg.Additionals[2], msg.Additionals[3] = msg.Additionals[3], msg.Additionals[2]
+	conn.client.handler.handle(ctx, msg)
+
+	evts := events()
+	require.Len(t, evts, 2)
+	assert.Equal(t, ServiceAdded, evts[0].Type)
+	assert.Equal(t, ServiceUpdated, evts[1].Type)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.1.100"), netip.MustParseAddr("fe80::1%en0")}, evts[1].Addrs)
+}
+
+func TestBrowseAddressExpiry(t *testing.T) {
+	emit, events := collectEvents()
+	session := newBrowseSession(t.Context(), "_http._tcp", emit)
+	const host = "myhost.local."
+	feedInstance(t, session, "My Web", host, "192.168.1.100")
+	v6 := mustBuildAAAA(t, host, "fe80::1", 120)
+	session.processRecord(v6, "en0")
+	session.processRecord(mustBuildAAAA(t, host, "fe80::1", 0), "en0")
+	require.Len(t, events(), 2, "goodbye must wait for cache expiry")
+
+	session.handleExpired(v6)
+	evts := events()
+	require.Len(t, evts, 3)
+	v4 := netip.MustParseAddr("192.168.1.100")
+	assert.Equal(t, []netip.Addr{v4, netip.MustParseAddr("fe80::1%en0")}, evts[1].Addrs)
+	assert.Equal(t, ServiceUpdated, evts[2].Type)
+	assert.Equal(t, []netip.Addr{v4}, evts[2].Addrs)
+	assert.Equal(t, v4, evts[2].Addr)
+}
+
+func TestBrowseAddressSnapshot(t *testing.T) {
+	emit, events := collectEvents()
+	session := newBrowseSession(t.Context(), "_http._tcp", emit)
+	const host = "myhost.local."
+	feedInstance(t, session, "My Web", host, "192.168.1.100")
+	session.processRecord(mustBuildA(t, host, "192.168.1.101", 120), "")
+	evts := events()
+	require.Len(t, evts, 2)
+	require.Len(t, evts[1].Addrs, 2)
+	evts[1].Addrs[0] = netip.Addr{}
+
+	// Mutating a delivered slice must not affect the session's address set.
+	session.processRecord(mustBuildA(t, host, "192.168.1.100", 120), "")
+	require.Len(t, events(), 2)
+
+	// Changing the SRV target invalidates all of the old host's addresses.
+	session.processRecord(mustBuildSRV(t, "My Web._http._tcp.local.", "other.local.", 8080, 120), "")
+	require.Len(t, events(), 2)
+	session.processRecord(mustBuildA(t, "other.local.", "192.168.1.102", 120), "")
+	evts = events()
+	require.Len(t, evts, 3)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("192.168.1.102")}, evts[2].Addrs)
+}
+
+func TestBrowseAddressEviction(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		victim      dnsmessage.Type
+		incomingTTL uint32
+		remaining   string
+	}{
+		{"AAAA", dnsmessage.TypeAAAA, 120, "192.168.1.100"},
+		{"A on unknown goodbye", dnsmessage.TypeA, 0, "2001:db8::1"},
+		{"PTR", dnsmessage.TypePTR, 120, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := newFakeBrowseConn(t, time.Minute)
+			defer func() { require.NoError(t, conn.Close()) }()
+
+			emit, events := collectEvents()
+			conn.OnServiceEvent(emit)
+			require.NoError(t, conn.Browse(t.Context(), "_http._tcp"))
+
+			ctx := &messageContext{source: &net.UDPAddr{}, timestamp: time.Now()}
+			msg := buildBrowseResponseMsg(t)
+			msg.Additionals = append(msg.Additionals, mustBuildAAAA(t, "myhost.local.", "2001:db8::1", 120))
+			for _, records := range [][]dnsmessage.Resource{msg.Answers, msg.Additionals} {
+				for i := range records {
+					if records[i].Header.Type == tc.victim {
+						records[i].Header.TTL = 5
+					}
+				}
+			}
+			conn.client.handler.handle(ctx, msg)
+			require.Len(t, events(), 2)
+
+			// The victim expires first, but is still live at eviction.
+			for i := range maxCacheEntries - conn.cache.len() {
+				name := fmt.Sprintf("host%d.local.", i)
+				conn.cache.insert(mustBuildA(t, name, "192.0.2.1", 120), ctx.timestamp)
+			}
+			conn.client.handler.handle(ctx, &dnsmessage.Message{
+				Answers: []dnsmessage.Resource{mustBuildA(t, "extra.local.", "192.0.2.2", tc.incomingTTL)},
+			})
+
+			evts := events()
+			if tc.victim == dnsmessage.TypePTR {
+				require.Empty(t, conn.cache.lookup("_http._tcp.local.", tc.victim, dnsmessage.ClassINET))
+				assert.Len(t, evts, 2, "capacity eviction must not announce service removal")
+
+				return
+			}
+			require.Empty(t, conn.cache.lookup("myhost.local.", tc.victim, dnsmessage.ClassINET))
+			require.Len(t, evts, 3)
+			assert.Equal(t, ServiceUpdated, evts[2].Type)
+			remaining := netip.MustParseAddr(tc.remaining)
+			assert.Equal(t, []netip.Addr{remaining}, evts[2].Addrs)
+			assert.Equal(t, remaining, evts[2].Addr)
+		})
+	}
 }

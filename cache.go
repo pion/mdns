@@ -80,8 +80,8 @@ func makeCacheKey(hdr dnsmessage.ResourceHeader) cacheKey {
 
 // insert adds or updates a record in the cache. It handles goodbye
 // packets (TTL=0, §10.1), the cache-flush bit (§10.2), and normal
-// insert/update operations.
-func (c *cache) insert(res dnsmessage.Resource, receivedAt time.Time) {
+// insert/update operations. It returns any record evicted for capacity.
+func (c *cache) insert(res dnsmessage.Resource, receivedAt time.Time) *dnsmessage.Resource {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -91,37 +91,36 @@ func (c *cache) insert(res dnsmessage.Resource, receivedAt time.Time) {
 	key := makeCacheKey(res.Header)
 
 	if res.Header.TTL == 0 {
-		c.insertGoodbye(key, res, receivedAt)
-
-		return
+		return c.insertGoodbye(key, res, receivedAt)
 	}
 
 	if hasCacheFlush {
 		c.applyCacheFlush(key, receivedAt)
 	}
 
-	c.insertOrUpdate(key, res, receivedAt)
+	return c.insertOrUpdate(key, res, receivedAt)
 }
 
 // insertGoodbye handles a record with TTL=0 (RFC 6762 §10.1).
 // If a matching record exists, its expiry is set to now+1s.
 // Otherwise a new entry is created with a 1s TTL. Goodbye entries
 // keep originalTTL=0 so they are never refresh candidates.
-func (c *cache) insertGoodbye(key cacheKey, res dnsmessage.Resource, receivedAt time.Time) {
+func (c *cache) insertGoodbye(key cacheKey, res dnsmessage.Resource, receivedAt time.Time) *dnsmessage.Resource {
 	entries := c.entries[key]
 	for idx := range entries {
 		if resourceDataEqual(entries[idx].resource, res) {
 			entries[idx].expiresAt = receivedAt.Add(goodbyeTTL)
 			entries[idx].originalTTL = 0
 
-			return
+			return nil
 		}
 	}
 
 	// Unknown record: insert with 1s TTL so that late listeners see
 	// the goodbye briefly before it expires.
 	res.Header.TTL = 1
-	c.appendEntry(key, cacheEntry{
+
+	return c.appendEntry(key, cacheEntry{
 		resource:  res,
 		createdAt: receivedAt,
 		expiresAt: receivedAt.Add(goodbyeTTL),
@@ -143,7 +142,7 @@ func (c *cache) applyCacheFlush(key cacheKey, receivedAt time.Time) {
 
 // insertOrUpdate adds a new record or updates the TTL of an existing
 // record with the same rdata. TTLs are clamped to maxRecordTTL.
-func (c *cache) insertOrUpdate(key cacheKey, res dnsmessage.Resource, receivedAt time.Time) {
+func (c *cache) insertOrUpdate(key cacheKey, res dnsmessage.Resource, receivedAt time.Time) *dnsmessage.Resource {
 	ttl := min(time.Duration(res.Header.TTL)*time.Second, maxRecordTTL)
 	entries := c.entries[key]
 
@@ -156,11 +155,11 @@ func (c *cache) insertOrUpdate(key cacheKey, res dnsmessage.Resource, receivedAt
 			entries[idx].refreshJitter = newRefreshJitter()
 			entries[idx].refreshesSent = 0
 
-			return
+			return nil
 		}
 	}
 
-	c.appendEntry(key, cacheEntry{
+	return c.appendEntry(key, cacheEntry{
 		resource:      res,
 		createdAt:     receivedAt,
 		expiresAt:     receivedAt.Add(ttl),
@@ -171,17 +170,20 @@ func (c *cache) insertOrUpdate(key cacheKey, res dnsmessage.Resource, receivedAt
 
 // appendEntry adds a new entry under key, evicting the entry closest to
 // expiry when the cache is at capacity.
-func (c *cache) appendEntry(key cacheKey, entry cacheEntry) {
+func (c *cache) appendEntry(key cacheKey, entry cacheEntry) *dnsmessage.Resource {
+	var evicted *dnsmessage.Resource
 	if c.size >= maxCacheEntries {
-		c.evictSoonestExpiring()
+		evicted = c.evictSoonestExpiring()
 	}
 
 	c.entries[key] = append(c.entries[key], entry)
 	c.size++
+
+	return evicted
 }
 
 // evictSoonestExpiring removes the entry with the earliest expiry.
-func (c *cache) evictSoonestExpiring() {
+func (c *cache) evictSoonestExpiring() *dnsmessage.Resource {
 	var victimKey cacheKey
 	victimIdx := -1
 	var victimExpiry time.Time
@@ -197,10 +199,11 @@ func (c *cache) evictSoonestExpiring() {
 	}
 
 	if victimIdx == -1 {
-		return
+		return nil
 	}
 
 	entries := c.entries[victimKey]
+	victim := entries[victimIdx].resource
 	entries = append(entries[:victimIdx], entries[victimIdx+1:]...)
 
 	if len(entries) == 0 {
@@ -210,6 +213,8 @@ func (c *cache) evictSoonestExpiring() {
 	}
 
 	c.size--
+
+	return &victim
 }
 
 // lookup returns non-expired records matching the name, type, and class.
@@ -244,8 +249,8 @@ func (c *cache) lookup(name string, rrType dnsmessage.Type, rrClass dnsmessage.C
 
 // sweep removes all expired entries from the cache and returns the
 // removed resources, so that callers can surface removals (e.g. browse
-// "service removed" events). Sweep is the only place that reports
-// removals: goodbye packets (§10.1) and cache-flush replacements
+// "service removed" events). Capacity evictions are returned by insert.
+// Goodbye packets (§10.1) and cache-flush replacements
 // (§10.2) shorten expiry rather than deleting, so they too surface
 // here once their grace period passes.
 func (c *cache) sweep() []dnsmessage.Resource {
